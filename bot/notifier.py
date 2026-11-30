@@ -140,11 +140,29 @@ async def notify_player_status_direct(
     await _notify_player_status(bot, b, club_doc, new_st)
 
 
-async def notify_player_by_cached_id(bot: Bot, booking_id: str, new_st: str) -> None:
-    """Уведомляет игрока сразу после нажатия админом кнопки в Telegram."""
+async def notify_player_by_cached_id(bot: Bot, env: str, booking_id: str, new_st: str) -> None:
+    """Уведомляет игрока сразу после нажатия админом кнопки в Telegram (с фолбэком в Firestore)."""
     cached = _RECENT_BOOKINGS.get(str(booking_id))
     if cached is not None:
         await _notify_player_status(bot, cached[0], cached[1], new_st)
+        return
+    bk_col = "dev_bookings" if env == "dev" else "bookings"
+    club_col = "dev_clubs_status" if env == "dev" else "clubs_status"
+    try:
+        async with ClientSession() as session:
+            async with session.get(f"{FIRESTORE_BASE}/{bk_col}/{booking_id}", timeout=HTTP_TIMEOUT) as r_bk:
+                if r_bk.status != 200:
+                    return
+                b_doc = _from_fs_doc(await r_bk.json())
+            club_id = int(b_doc.get("club") or 0)
+            club_doc = None
+            if club_id:
+                async with session.get(f"{FIRESTORE_BASE}/{club_col}/{club_id}", timeout=HTTP_TIMEOUT) as r_cl:
+                    if r_cl.status == 200:
+                        club_doc = _from_fs_doc(await r_cl.json())
+            await _notify_player_status(bot, b_doc, club_doc, new_st)
+    except Exception as exc:
+        logger.warning("⚠️ Ошибка фолбэк-уведомления игрока %s: %s", booking_id, exc)
 
 
 async def update_booking_status(env: str, booking_id: str, new_status: str) -> bool:
@@ -208,13 +226,20 @@ def _get_club_name(club_id: int, club_doc: dict[str, Any] | None) -> str:
     return DEFAULT_CLUB_NAMES.get(club_id, f"Клуб #{club_id}")
 
 
+def _fmt_frac_hour(h: float) -> str:
+    raw_mins = int(round((float(h) % 24) * 60))
+    norm = raw_mins % 1440
+    return f"{norm // 60:02d}:{norm % 60:02d}"
+
+
 def _format_booking_time(b: dict[str, Any]) -> str:
+    date_str = str(b.get("dateStr") or "").strip()
     day_idx = int(b.get("day") or 0)
-    day_lbl = DAYS_RU[day_idx] if 0 <= day_idx < len(DAYS_RU) else "Сегодня"
-    start_h = int(b.get("start") or 0)
-    hrs = int(b.get("hours") or 1)
-    end_h = (start_h + hrs) % 24
-    return f"{day_lbl}, {start_h:02d}:00–{end_h:02d}:00 ({hrs} ч)"
+    day_lbl = date_str if date_str else (DAYS_RU[day_idx] if 0 <= day_idx < len(DAYS_RU) else "Сегодня")
+    start_h = float(b.get("start") or 0)
+    hrs = float(b.get("hours") or 1)
+    hrs_lbl = int(hrs) if hrs == int(hrs) else hrs
+    return f"{day_lbl}, {_fmt_frac_hour(start_h)}–{_fmt_frac_hour(start_h + hrs)} ({hrs_lbl} ч)"
 
 
 def _decode_shot_bytes(shot_img: str | None) -> bytes | None:
@@ -244,6 +269,21 @@ async def _notify_admins_new_booking(
     price_str = f"{price:,}".replace(",", " ") + " сум"
     shot_name = html.escape(str(b.get("shot") or "прикреплён"))
     env_tag = " [DEV]" if env == "dev" else ""
+    pay_method = str(b.get("payMethod") or "card")
+    pay_lbl = {
+        "reception": "🏢 Оплата на ресепшене",
+        "call": "📞 Подтверждение по звонку",
+    }.get(pay_method, f"💳 Перевод (чек: {shot_name})")
+
+    p_name = html.escape(str(b.get("playerName") or "").strip())
+    p_user = html.escape(str(b.get("playerUsername") or "").strip().lstrip("@"))
+    p_phone = html.escape(str(b.get("playerPhone") or "").strip())
+    client_lines = ""
+    if p_name or p_user:
+        u_tag = f" (@{p_user})" if p_user else ""
+        client_lines += f"👤 <b>Клиент:</b> {p_name or 'Игрок'}{u_tag}\n"
+    if p_phone:
+        client_lines += f"📞 <b>Телефон:</b> {p_phone}\n"
 
     text = (
         f"🔔 <b>НОВАЯ ЗАЯВКА НА БРОНЬ{env_tag}</b>\n\n"
@@ -251,7 +291,8 @@ async def _notify_admins_new_booking(
         f"🖥️ <b>Место:</b> #{seat}\n"
         f"🕒 <b>Время:</b> {time_str}\n"
         f"💰 <b>Сумма:</b> <code>{price_str}</code>\n"
-        f"📎 <b>Чек:</b> {shot_name}"
+        f"{client_lines}"
+        f"📎 <b>Оплата:</b> {pay_lbl}"
     )
 
     kb = InlineKeyboardMarkup(
