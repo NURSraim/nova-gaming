@@ -12,6 +12,7 @@ from aiogram.types import (
 from bot.config import WEBAPP_URL
 from bot.notifier import (
     is_user_authorized_for_booking,
+    mark_admin_messages_decided,
     notify_player_by_cached_id,
     update_booking_status,
 )
@@ -37,11 +38,14 @@ async def cmd_start(message: types.Message):
         f"Нажми кнопку ниже, чтобы открыть приложение 👇"
     )
 
+    base_url = WEBAPP_URL.split("?")[0] if WEBAPP_URL else "https://nursraim.github.io/nova-gaming/"
+    fresh_webapp_url = f"{base_url}?v=6"
+
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(
                 text="🚀 Открыть Nova Gaming",
-                web_app=WebAppInfo(url=WEBAPP_URL),
+                web_app=WebAppInfo(url=fresh_webapp_url),
             )],
             [InlineKeyboardButton(
                 text="📖 Как это работает?",
@@ -120,25 +124,51 @@ async def cb_booking_decision(callback: types.CallbackQuery):
         return
 
     stamp = "\n\n✅ <b>СТАТУС: ОДОБРЕНО АДМИНИСТРАТОРОМ</b>" if new_st == "ok" else "\n\n❌ <b>СТАТУС: ОТКЛОНЕНО АДМИНИСТРАТОРОМ</b>"
-    await callback.answer("✅ Бронь подтверждена!" if new_st == "ok" else "❌ Бронь отклонена")
-    if callback.bot:
-        await notify_player_by_cached_id(callback.bot, booking_id, new_st)
 
+    # 1. Сначала мгновенно убираем кнопки и ставим штамп на сообщении
     if callback.message:
         try:
             if callback.message.photo:
-                base_cap = callback.message.caption or ""
+                base_cap = callback.message.html_caption or callback.message.caption or ""
+                if "СТАТУС:" not in base_cap:
+                    base_cap += stamp
                 await callback.message.edit_caption(
-                    caption=base_cap + stamp,
+                    caption=base_cap,
                     reply_markup=None,
                     parse_mode="HTML",
                 )
             else:
-                base_txt = callback.message.text or ""
+                base_txt = callback.message.html_text or callback.message.text or ""
+                if "СТАТУС:" not in base_txt:
+                    base_txt += stamp
                 await callback.message.edit_text(
-                    text=base_txt + stamp,
+                    text=base_txt,
                     reply_markup=None,
                     parse_mode="HTML",
                 )
+        except Exception:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+
+    await callback.answer("✅ Бронь подтверждена!" if new_st == "ok" else "❌ Бронь отклонена")
+
+    # 2. Обновляем сообщения у остальных админов (если их несколько) и уведомляем игрока
+    if callback.bot:
+        try:
+            cur_chat = callback.message.chat.id if callback.message else None
+            cur_msg = callback.message.message_id if callback.message else None
+            await mark_admin_messages_decided(
+                callback.bot,
+                booking_id,
+                new_st,
+                skip_chat_id=cur_chat,
+                skip_message_id=cur_msg,
+            )
+        except Exception:
+            pass
+        try:
+            await notify_player_by_cached_id(callback.bot, env, booking_id, new_st)
         except Exception:
             pass
