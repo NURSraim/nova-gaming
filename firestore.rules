@@ -1,0 +1,62 @@
+rules_version = '2';
+
+// =========================================================================
+// 🛡️ NOVA GAMING — PRODUCTION CLOUD FIRESTORE SECURITY RULES
+// =========================================================================
+// Вставьте эти правила в Firebase Console -> Firestore Database -> Rules
+// ПОСЛЕ того, как добавите переменную FIREBASE_SERVICE_ACCOUNT_JSON в Render!
+//
+// Как это работает:
+// - Клиент (Mini App) может ТОЛЬКО читать публичные данные каталога и статусы.
+// - Любая ЗАПИСЬ (брони, заказы бара, статусы, настройки клуба, оценки)
+//   наглухо заблокирована с браузера/DevTools (`allow write: if false;`)
+//   и проходит ИСКЛЮЧИТЕЛЬНО через наш Render API (bot/main.py)
+//   после криптографической проверки Telegram HMAC-SHA256 (initData) + RBAC!
+// =========================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Продакшн-коллекции
+    match /clubs_status/{clubId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /bookings/{bookingId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /bar_orders/{orderId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /club_ratings/{ratingId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // Полигон разработки (/dev) — изолирован от прода
+    match /dev_clubs_status/{clubId} {
+      allow read, write: if true;
+    }
+
+    match /dev_bookings/{bookingId} {
+      allow read, write: if true;
+    }
+
+    match /dev_bar_orders/{orderId} {
+      allow read, write: if true;
+    }
+
+    match /dev_club_ratings/{ratingId} {
+      allow read, write: if true;
+    }
+
+    // Всё остальное по умолчанию закрыто
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

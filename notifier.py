@@ -16,6 +16,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
 )
+from bot.firestore_client import fs_get_club_cached, get_firestore_auth_headers
 
 logger = logging.getLogger("nova.notifier")
 
@@ -40,6 +41,8 @@ DAYS_RU = ["Сегодня", "Завтра", "Послезавтра"]
 
 # Кэш последних заявок в памяти бота (0 лишних чтений Firestore при нажатии кнопок!)
 _RECENT_BOOKINGS: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
+# Кэш отправленных админам пуш-сообщений (чтобы убирать кнопки при решении из Mini App или от другого админа)
+_ADMIN_PUSH_MESSAGES: dict[str, list[tuple[int, int, bool, str]]] = {}
 
 
 def _cache_booking(booking_id: str, b: dict[str, Any], club_doc: dict[str, Any] | None) -> None:
@@ -122,12 +125,74 @@ async def notify_new_booking_direct(
     bot: Bot,
     env: str,
     b: dict[str, Any],
-    club_doc: dict[str, Any] | None,
+    club_doc: dict[str, Any] | None = None,
 ) -> None:
-    """Мгновенная отправка уведомления админам напрямую от Mini App (0 чтений Firestore!)."""
+    """Мгновенная отправка уведомления админам: реальные adminIds всегда берутся из Firestore (не из POST)!"""
     bid = str(b.get("id") or "")
-    _cache_booking(bid, b, club_doc)
-    await _notify_admins_new_booking(bot, env, b, club_doc)
+    club_id = int(b.get("club") or 0)
+    real_club_doc = club_doc
+    if club_id > 0:
+        try:
+            async with ClientSession() as session:
+                fetched = await fs_get_club_cached(session, env, club_id)
+                if fetched:
+                    real_club_doc = fetched
+        except Exception as exc:
+            logger.debug("Club fetch fallback (%s): %s", club_id, exc)
+    _cache_booking(bid, b, real_club_doc)
+    await _notify_admins_new_booking(bot, env, b, real_club_doc)
+
+
+async def mark_admin_messages_decided(
+    bot: Bot,
+    booking_id: str,
+    new_st: str,
+    reason: str = "",
+    skip_chat_id: int | None = None,
+    skip_message_id: int | None = None,
+) -> None:
+    """Убирает кнопки Одобрить/Отклонить и добавляет штамп на всех пуш-сообщениях этой брони."""
+    entries = _ADMIN_PUSH_MESSAGES.pop(str(booking_id), [])
+    if not entries:
+        return
+    reason_clean = html.escape(str(reason or "").strip())
+    stamp = (
+        "\n\n✅ <b>СТАТУС: ОДОБРЕНО АДМИНИСТРАТОРОМ</b>"
+        if new_st == "ok"
+        else (
+            f"\n\n❌ <b>СТАТУС: ОТКЛОНЕНО АДМИНИСТРАТОРОМ</b>"
+            + (f"\n💬 <b>Причина:</b> {reason_clean}" if reason_clean else "")
+        )
+    )
+    for chat_id, msg_id, is_photo, orig_text in entries:
+        if skip_chat_id is not None and chat_id == skip_chat_id and msg_id == skip_message_id:
+            continue
+        try:
+            if is_photo:
+                await bot.edit_message_caption(
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    caption=orig_text + stamp,
+                    reply_markup=None,
+                    parse_mode="HTML",
+                )
+            else:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    text=orig_text + stamp,
+                    reply_markup=None,
+                    parse_mode="HTML",
+                )
+        except Exception:
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    reply_markup=None,
+                )
+            except Exception:
+                pass
 
 
 async def notify_player_status_direct(
@@ -137,11 +202,22 @@ async def notify_player_status_direct(
     new_st: str,
 ) -> None:
     """Мгновенное уведомление игрока о подтверждении/отклонении брони (0 чтений Firestore!)."""
+    bid = str(b.get("id") or "")
+    if bid:
+        await mark_admin_messages_decided(bot, bid, new_st, str(b.get("rejectReason") or ""))
     await _notify_player_status(bot, b, club_doc, new_st)
 
 
-async def notify_player_by_cached_id(bot: Bot, env: str, booking_id: str, new_st: str) -> None:
+async def notify_player_by_cached_id(
+    bot: Bot,
+    env: str,
+    booking_id: str,
+    new_st: str | None = None,
+) -> None:
     """Уведомляет игрока сразу после нажатия админом кнопки в Telegram (с фолбэком в Firestore)."""
+    # Совместимость со старым вызовом (bot, booking_id, new_st)
+    if new_st is None:
+        booking_id, new_st, env = env, booking_id, "prod"
     cached = _RECENT_BOOKINGS.get(str(booking_id))
     if cached is not None:
         await _notify_player_status(bot, cached[0], cached[1], new_st)
@@ -170,9 +246,10 @@ async def update_booking_status(env: str, booking_id: str, new_status: str) -> b
     col = "dev_bookings" if env == "dev" else "bookings"
     url = f"{FIRESTORE_BASE}/{col}/{booking_id}?updateMask.fieldPaths=st"
     body = {"fields": {"st": {"stringValue": new_status}}}
+    headers = {"Content-Type": "application/json", **get_firestore_auth_headers()}
     try:
         async with ClientSession() as session:
-            async with session.patch(url, json=body, timeout=HTTP_TIMEOUT) as resp:
+            async with session.patch(url, json=body, headers=headers, timeout=HTTP_TIMEOUT) as resp:
                 if resp.status in (200, 201):
                     logger.info("✅ Firestore обновлён: %s/%s -> st=%s", col, booking_id, new_status)
                     return True
@@ -313,27 +390,35 @@ async def _notify_admins_new_booking(
     img_bytes = _decode_shot_bytes(b.get("shotImg"))
     recipients = _extract_admin_ids(club_doc)
 
+    sent_msgs: list[tuple[int, int, bool, str]] = []
     for admin_uid in recipients:
         try:
             if img_bytes:
                 photo = BufferedInputFile(img_bytes, filename="receipt.jpg")
-                await bot.send_photo(
+                sent = await bot.send_photo(
                     chat_id=admin_uid,
                     photo=photo,
                     caption=text,
                     reply_markup=kb,
                     parse_mode="HTML",
                 )
+                sent_msgs.append((admin_uid, sent.message_id, True, text))
             else:
-                await bot.send_message(
+                sent = await bot.send_message(
                     chat_id=admin_uid,
                     text=text,
                     reply_markup=kb,
                     parse_mode="HTML",
                 )
+                sent_msgs.append((admin_uid, sent.message_id, False, text))
             logger.info("📨 Уведомление о брони %s отправлено админу TG ID=%s", booking_id, admin_uid)
         except Exception as exc:
             logger.warning("⚠️ Не удалось отправить пуш админу %s: %s", admin_uid, exc)
+    if booking_id and sent_msgs:
+        if len(_ADMIN_PUSH_MESSAGES) > 500:
+            for old_k in list(_ADMIN_PUSH_MESSAGES.keys())[:150]:
+                _ADMIN_PUSH_MESSAGES.pop(old_k, None)
+        _ADMIN_PUSH_MESSAGES[booking_id] = sent_msgs
 
 
 async def _notify_player_status(
@@ -363,11 +448,14 @@ async def _notify_player_status(
             f"Ждём вас в клубе! Приятной игры 🎮"
         )
     elif new_st == "no":
+        reason = html.escape(str(b.get("rejectReason") or "").strip())
+        reason_line = f"💬 <b>Причина:</b> {reason}\n" if reason else ""
         msg = (
             f"❌ <b>Заявка на бронь отклонена</b>\n\n"
             f"🏢 <b>Клуб:</b> {club_name}\n"
             f"🖥️ <b>Место:</b> #{seat}\n"
-            f"🕒 <b>Время:</b> {time_str}\n\n"
+            f"🕒 <b>Время:</b> {time_str}\n"
+            f"{reason_line}\n"
             f"Если перевод был выполнен — свяжитесь с администратором клуба."
         )
     else:
