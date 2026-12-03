@@ -39,7 +39,7 @@ async def cmd_start(message: types.Message):
     )
 
     base_url = WEBAPP_URL.split("?")[0] if WEBAPP_URL else "https://nursraim.github.io/nova-gaming/"
-    fresh_webapp_url = f"{base_url}?v=6"
+    fresh_webapp_url = f"{base_url}?v=8"
 
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[

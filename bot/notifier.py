@@ -16,6 +16,11 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
 )
+from bot.firestore_client import (
+    extract_club_owner_ids,
+    fs_get_club_cached,
+    get_firestore_auth_headers,
+)
 
 logger = logging.getLogger("nova.notifier")
 
@@ -34,6 +39,7 @@ DEFAULT_CLUB_NAMES: dict[int, str] = {
     2: "Next Level Esports",
     3: "Pixel Zone Lounge",
     4: "Level Up Bootcamp",
+    5: "NOVA Ц-1",
 }
 
 DAYS_RU = ["Сегодня", "Завтра", "Послезавтра"]
@@ -100,7 +106,8 @@ async def is_user_authorized_for_booking(env: str, booking_id: str, user_id: int
         return True
     cached = _RECENT_BOOKINGS.get(str(booking_id))
     if cached is not None:
-        return int(user_id) in _extract_admin_ids(cached[1])
+        uid_int = int(user_id)
+        return uid_int in _extract_admin_ids(cached[1]) or uid_int in extract_club_owner_ids(cached[1])
     bk_col = "dev_bookings" if env == "dev" else "bookings"
     club_col = "dev_clubs_status" if env == "dev" else "clubs_status"
     try:
@@ -114,7 +121,8 @@ async def is_user_authorized_for_booking(env: str, booking_id: str, user_id: int
                 return False
             async with session.get(f"{FIRESTORE_BASE}/{club_col}/{club_id}", timeout=HTTP_TIMEOUT) as r_cl:
                 club_doc = _from_fs_doc(await r_cl.json()) if r_cl.status == 200 else None
-            return int(user_id) in _extract_admin_ids(club_doc)
+            uid_int = int(user_id)
+            return uid_int in _extract_admin_ids(club_doc) or uid_int in extract_club_owner_ids(club_doc)
     except Exception as exc:
         logger.error("Ошибка проверки прав админа: %s", exc)
         return False
@@ -124,12 +132,22 @@ async def notify_new_booking_direct(
     bot: Bot,
     env: str,
     b: dict[str, Any],
-    club_doc: dict[str, Any] | None,
+    club_doc: dict[str, Any] | None = None,
 ) -> None:
-    """Мгновенная отправка уведомления админам напрямую от Mini App (0 чтений Firestore!)."""
+    """Мгновенная отправка уведомления админам: реальные adminIds всегда берутся из Firestore (не из POST)!"""
     bid = str(b.get("id") or "")
-    _cache_booking(bid, b, club_doc)
-    await _notify_admins_new_booking(bot, env, b, club_doc)
+    club_id = int(b.get("club") or 0)
+    real_club_doc = club_doc
+    if club_id > 0:
+        try:
+            async with ClientSession() as session:
+                fetched = await fs_get_club_cached(session, env, club_id)
+                if fetched:
+                    real_club_doc = fetched
+        except Exception as exc:
+            logger.debug("Club fetch fallback (%s): %s", club_id, exc)
+    _cache_booking(bid, b, real_club_doc)
+    await _notify_admins_new_booking(bot, env, b, real_club_doc)
 
 
 async def mark_admin_messages_decided(
@@ -235,9 +253,10 @@ async def update_booking_status(env: str, booking_id: str, new_status: str) -> b
     col = "dev_bookings" if env == "dev" else "bookings"
     url = f"{FIRESTORE_BASE}/{col}/{booking_id}?updateMask.fieldPaths=st"
     body = {"fields": {"st": {"stringValue": new_status}}}
+    headers = {"Content-Type": "application/json", **get_firestore_auth_headers()}
     try:
         async with ClientSession() as session:
-            async with session.patch(url, json=body, timeout=HTTP_TIMEOUT) as resp:
+            async with session.patch(url, json=body, headers=headers, timeout=HTTP_TIMEOUT) as resp:
                 if resp.status in (200, 201):
                     logger.info("✅ Firestore обновлён: %s/%s -> st=%s", col, booking_id, new_status)
                     return True

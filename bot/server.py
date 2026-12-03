@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT_DIR))
 from aiohttp import ClientSession, ClientTimeout, web
 from bot.config import BOT_TOKEN
 from bot.security import (
+    DEV_MODE,
     create_mock_init_data,
     get_user_role,
     validate_init_data,
@@ -34,8 +35,7 @@ FIRESTORE_BASE_URL = (
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 HTTP_TIMEOUT = ClientTimeout(total=8)
 
-# Тестовые персоны для полигона dev.html (доступны только в DEV_MODE)
-DEV_MODE = True
+# Тестовые персоны для полигона dev.html (доступны ТОЛЬКО при DEV_MODE=1 в env!)
 DEV_PERSONAS: dict[str, dict[str, Any]] = {
     "user": {"id": 1001, "username": "test_player", "first_name": "Нурик (Игрок)"},
     "admin": {"id": 2001, "username": "nova_admin_1", "first_name": "Админ Арены #1"},

@@ -6,22 +6,28 @@ Nova Gaming — Модуль криптографической безопасн
 import hashlib
 import hmac
 import json
+import os
 import time
 from urllib.parse import parse_qsl, urlencode
 
 # ==========================================
-# 🛡️ СПИСКИ ДОСТУПА (ROLE-BASED ACCESS CONTROL)
-# В продакшене они хранятся в Firestore, здесь базовый реестр
+# 🛡️ РЕЖИМ РАЗРАБОТКИ И СПИСКИ ДОСТУПА (RBAC)
+# В продакшене DEV_MODE ВСЕГДА выключен (0)! Включается только явно: DEV_MODE=1
 # ==========================================
+DEV_MODE: bool = os.environ.get("DEV_MODE", "0").strip() == "1"
+
 SUPER_ADMIN_IDS: set[int] = {
     5619771997,  # Нурик (Root / Владелец платформы Nova Gaming)
-    9999,        # Тестовый суперадмин для /dev полигона
-}
+} | ({9999} if DEV_MODE else set())
 
-CLUB_ADMIN_REGISTRY: dict[int, int] = {
-    2001: 1,     # Telegram ID 2001 -> Админ Nova Cyber Arena (Клуб #1)
-    2002: 2,     # Telegram ID 2002 -> Админ Next Level (Клуб #2)
-}
+CLUB_ADMIN_REGISTRY: dict[int, int] = (
+    {
+        2001: 1,  # Тестовый админ Nova Cyber Arena (только при DEV_MODE=1)
+        2002: 2,  # Тестовый админ Next Level (только при DEV_MODE=1)
+    }
+    if DEV_MODE
+    else {}
+)
 
 MAX_FUTURE_SKEW_SECONDS = 60  # Допустимый рассинхрон часов сервера/клиента (60 сек)
 
@@ -193,11 +199,19 @@ if __name__ == "__main__":
     # ВАЖНО: В тестах используется ТОЛЬКО фейковый токен, никогда не реальный!
     FAKE_TEST_TOKEN = "123456789:FAKE_UNIT_TEST_TOKEN_DO_NOT_USE_IN_PROD"
 
-    # 1. Честный админ клуба
+    # 1. В продакшн-режиме (DEV_MODE=0) тестовый ID 9999 НЕ является суперадмином!
+    if not DEV_MODE:
+        assert get_user_role(9999)["role"] == "user"
+        assert get_user_role(5619771997)["role"] == "sys"
+        print("1. Prod RBAC (9999 blocked, Root OK): ✅ OK")
+    else:
+        valid_str = create_mock_init_data(2001, "nova_admin", "Admin Timur", FAKE_TEST_TOKEN)
+        r1 = validate_init_data(valid_str, FAKE_TEST_TOKEN)
+        assert r1 is not None and get_user_role(r1["user"]["id"])["role"] == "admin"
+        print("1. Dev админ клуба:                 ✅ OK")
+
     valid_str = create_mock_init_data(2001, "nova_admin", "Admin Timur", FAKE_TEST_TOKEN)
-    r1 = validate_init_data(valid_str, FAKE_TEST_TOKEN)
-    assert r1 is not None and get_user_role(r1["user"]["id"])["role"] == "admin"
-    print("1. Честный админ клуба:             ✅ OK")
+    assert validate_init_data(valid_str, FAKE_TEST_TOKEN) is not None
 
     # 2. Подмена ID хакером
     hacked_str = valid_str.replace("2001", "9999")
